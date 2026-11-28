@@ -1,17 +1,20 @@
 Package: ristools
 Title: R package for working RIS files, prioritising simplicity and transparency
-Version: 1.1.4
+Version: 1.2.0
 Authors@R:
     person("Mark", "Engelbert", email = "mengelbert@3ieimpact.org",
            role = c("aut", "cre"))
-Description: Reads and writes RIS files with minimal "interpretation". A RIS file becomes a data frame whose columns are the file's own tags, so it can be inspected, edited and written back with nothing renamed, merged or reordered. Multiple values in a single field (authors, keywords, JEL descriptors, ISSNs) are joined with a delimiter ( | ) that rarely appears in real data, making the conversion reversible. OpenAlex works can be read from JSON into the same flat data frame and written out as RIS.
+Description: Reads and writes RIS files with minimal "interpretation". A RIS file becomes a data frame whose columns are the file's own tags, so it can be inspected, edited and written back with nothing renamed, merged or reordered. Multiple values in a single field (authors, keywords, JEL descriptors, ISSNs) are joined with a delimiter ( | ) that rarely appears in real data, making the conversion reversible. OpenAlex works can be read from JSON into the same flat data frame and written out as RIS, and missing metadata can be filled from CrossRef, OpenAlex and Semantic Scholar without overwriting what is already there.
 License: GPL-3
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 Imports:
+    httr2 (>= 1.1.0),
     jsonlite,
-    stats
+    stats,
+    stringdist,
+    utils
 Suggests:
     testthat (>= 3.0.0)
 Config/testthat/edition: 3
-Config/roxygen2/version: 8.1.0
+Config/roxygen2/version: 8.1.1
