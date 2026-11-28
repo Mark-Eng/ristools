@@ -4,9 +4,9 @@
 \name{ristools-package}
 \alias{ristools}
 \alias{ristools-package}
-\title{ristools: Faithful Reading and Writing of RIS and BibTeX Bibliographic Files}
+\title{ristools: R package for working RIS files, prioritising simplicity and transparency}
 \description{
-Reads and writes RIS and BibTeX bibliographic files without the data loss that affects several existing implementations. A RIS file becomes a data frame whose columns are the file's own tags, so it can be inspected, edited and written back with nothing renamed, merged or reordered. Multiple values in a single field (authors, keywords, JEL descriptors, ISSNs) are joined with a delimiter that cannot occur in bibliographic text, making the conversion reversible. Also handles byte order marks, detects file encoding, and preserves trailing punctuation in titles and tags containing digits. OpenAlex works can be read from JSON into the same flat data frame and written out as RIS.
+Reads and writes RIS files with minimal "interpretation". A RIS file becomes a data frame whose columns are the file's own tags, so it can be inspected, edited and written back with nothing renamed, merged or reordered. Multiple values in a single field (authors, keywords, JEL descriptors, ISSNs) are joined with a delimiter ( | ) that rarely appears in real data, making the conversion reversible. OpenAlex works can be read from JSON into the same flat data frame and written out as RIS, and missing metadata can be filled from CrossRef, OpenAlex and Semantic Scholar without overwriting what is already there.
 }
 \author{
 \strong{Maintainer}: Mark Engelbert \email{mengelbert@3ieimpact.org}
