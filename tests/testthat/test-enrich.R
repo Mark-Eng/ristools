@@ -358,6 +358,365 @@ test_that("a provider failing repeatedly is dropped for the rest of the run", {
   expect_true(any(grepl("disabled", enrich_report(out)$reason)))
 })
 
+test_that("a provider whose allowance is used up is dropped at once", {
+  df <- data.frame(TY = "JOUR", TI = paste("Some long enough title", 1:4),
+                   stringsAsFactors = FALSE)
+  calls <- 0
+  p <- list(name = "spent", lookup = function(query) {
+    calls <<- calls + 1
+    stop(enrich_http_error("HTTP 429 from https://example.org: wait 21.9 hours",
+                           status = 429L, retry_after = 78755))
+  })
+  suppressMessages(expect_message(
+    out <- suppressWarnings(ris_enrich(df, providers = list(p),
+                                       progress = FALSE, cache = FALSE)),
+    "spent refused further requests"
+  ))
+  expect_equal(calls, 1)
+  rep <- enrich_report(out)
+  expect_true(any(grepl("daily allowance used up", rep$reason)))
+})
+
+
+# ---- the OpenAlex check before a run ----------------------------------------
+
+# Mocked OpenAlex: /rate-limit answers with `rate_limit` (a body list, or an
+# httr2 response for failures), everything else with no results. `log`
+# records each URL requested.
+mock_openalex <- function(rate_limit, log = new.env()) {
+  log$urls <- character(0)
+  httr2::local_mocked_responses(function(req) {
+    log$urls <- c(log$urls, req$url)
+    if (grepl("/rate-limit", req$url, fixed = TRUE)) {
+      if (inherits(rate_limit, "httr2_response")) {
+        return(rate_limit)
+      }
+      return(httr2::response_json(body = rate_limit))
+    }
+    httr2::response_json(body = list(results = list()))
+  }, env = parent.frame())
+  log
+}
+
+oa_budget <- function(remaining = 0.95, prepaid = 0) {
+  list(rate_limit = list(
+    daily_budget_usd = 1, daily_remaining_usd = remaining,
+    prepaid_remaining_usd = prepaid, resets_in_seconds = 43200,
+    endpoint_costs_usd = list(singleton = 0, list = 0.0001, search = 0.001)
+  ))
+}
+
+oa_df <- function() {
+  data.frame(TY = "JOUR",
+             TI = c("Cash transfers and child health in Kenya",
+                    "Microfinance and women's empowerment in Bangladesh"),
+             stringsAsFactors = FALSE)
+}
+
+test_that("with no OpenAlex key and no prompting, it warns and goes ahead", {
+  log <- mock_openalex(oa_budget())
+  expect_warning(
+    out <- suppressMessages(ris_enrich(
+      oa_df(), providers = "openalex", openalex_api_key = "",
+      progress = FALSE, cache = FALSE, confirm = FALSE
+    )),
+    "no OpenAlex API key found"
+  )
+  expect_equal(nrow(out), 2)
+  # no key, so no key check: just the two title searches
+  expect_false(any(grepl("rate-limit", log$urls)))
+  expect_length(log$urls, 2)
+})
+
+test_that("the no-key warning names .Renviron's startup-only reading", {
+  mock_openalex(oa_budget())
+  expect_warning(
+    suppressMessages(ris_enrich(
+      oa_df(), providers = "openalex", openalex_api_key = "",
+      progress = FALSE, cache = FALSE, confirm = FALSE
+    )),
+    "readRenviron"
+  )
+})
+
+test_that("with no OpenAlex key the user can leave OpenAlex out, or stop", {
+  log <- mock_openalex(oa_budget())
+  local_mocked_bindings(enrich_menu = function(title, choices) 2L)
+  other <- routing_provider("fake")
+  out <- suppressMessages(ris_enrich(
+    oa_df(), providers = list("openalex", other), openalex_api_key = "",
+    progress = FALSE, cache = FALSE, confirm = TRUE
+  ))
+  expect_length(log$urls, 0)
+  expect_false("openalex" %in% enrich_report(out)$provider)
+
+  # OpenAlex alone, left out: nothing left to ask
+  expect_error(
+    suppressMessages(ris_enrich(
+      oa_df(), providers = "openalex", openalex_api_key = "",
+      progress = FALSE, cache = FALSE, confirm = TRUE
+    )),
+    "no providers to ask"
+  )
+
+  local_mocked_bindings(enrich_menu = function(title, choices) 3L)
+  expect_error(
+    suppressMessages(ris_enrich(
+      oa_df(), providers = "openalex", openalex_api_key = "",
+      progress = FALSE, cache = FALSE, confirm = TRUE
+    )),
+    "stopped before any lookups"
+  )
+  # a cancelled menu (0) stops too
+  local_mocked_bindings(enrich_menu = function(title, choices) 0L)
+  expect_error(
+    suppressMessages(ris_enrich(
+      oa_df(), providers = "openalex", openalex_api_key = "",
+      progress = FALSE, cache = FALSE, confirm = TRUE
+    )),
+    "stopped before any lookups"
+  )
+  expect_length(log$urls, 0)
+})
+
+test_that("a key is checked with OpenAlex and its budget reported", {
+  log <- mock_openalex(oa_budget())
+  msgs <- testthat::capture_messages(
+    out <- ris_enrich(oa_df(), providers = "openalex",
+                      openalex_api_key = "abcdefgh1234",
+                      progress = FALSE, cache = FALSE, confirm = FALSE)
+  )
+  msgs <- paste(msgs, collapse = "")
+  expect_match(msgs, "OpenAlex API key found (the openalex_api_key argument, ending \"1234\") and accepted",
+               fixed = TRUE)
+  expect_match(msgs, "Left today: $0.95 of $1.00 (resets in 12.0 hours)",
+               fixed = TRUE)
+  expect_match(msgs, "at most 2 OpenAlex title searches and 0 DOI lookups",
+               fixed = TRUE)
+  # the whole key is never printed
+  expect_false(grepl("abcdefgh1234", msgs, fixed = TRUE))
+  expect_match(log$urls[1], "rate-limit")
+  expect_length(log$urls, 3)
+})
+
+test_that("the key's source is named when it comes from the environment", {
+  mock_openalex(oa_budget())
+  old <- Sys.getenv("OPENALEX_API_KEY", unset = NA)
+  on.exit(
+    if (is.na(old)) Sys.unsetenv("OPENALEX_API_KEY")
+    else Sys.setenv(OPENALEX_API_KEY = old),
+    add = TRUE
+  )
+  Sys.setenv(OPENALEX_API_KEY = "envkey987654")
+  msgs <- paste(testthat::capture_messages(
+    ris_enrich(oa_df(), providers = "openalex", progress = FALSE,
+               cache = FALSE, confirm = FALSE)
+  ), collapse = "")
+  expect_match(msgs, "OPENALEX_API_KEY environment variable, ending \"7654\"",
+               fixed = TRUE)
+})
+
+test_that("a rejected key stops the run before any lookups", {
+  log <- mock_openalex(httr2::response(status_code = 401,
+                                       body = charToRaw("Invalid API key")))
+  expect_error(
+    suppressMessages(ris_enrich(oa_df(), providers = "openalex",
+                                openalex_api_key = "badkey00",
+                                progress = FALSE, cache = FALSE,
+                                confirm = FALSE)),
+    "OpenAlex rejected it"
+  )
+  expect_length(log$urls, 1)
+})
+
+test_that("a key check that fails is reported and the run goes ahead", {
+  # a 400 that isn't about the key (a 5xx would be retried, slowly)
+  log <- mock_openalex(httr2::response(status_code = 400,
+                                       body = charToRaw("Bad request")))
+  suppressMessages(expect_message(
+    suppressWarnings(ris_enrich(oa_df(), providers = "openalex",
+                                openalex_api_key = "somekey1",
+                                progress = FALSE, cache = FALSE,
+                                confirm = FALSE)),
+    "checking it with OpenAlex failed"
+  ))
+  expect_length(log$urls, 3)
+})
+
+test_that("a run bigger than the budget left is flagged before it starts", {
+  # two title searches at $0.001 = $0.002, with $0.001 left
+  mock_openalex(oa_budget(remaining = 0.001))
+  expect_warning(
+    suppressMessages(ris_enrich(oa_df(), providers = "openalex",
+                                openalex_api_key = "somekey1",
+                                progress = FALSE, cache = FALSE,
+                                confirm = FALSE)),
+    "may cost more than the \\$0.0010 left.*dropped for the rest of the run"
+  )
+  # prepaid credit covers the rest: say it would be charged
+  mock_openalex(oa_budget(remaining = 0.001, prepaid = 5))
+  expect_warning(
+    suppressMessages(ris_enrich(oa_df(), providers = "openalex",
+                                openalex_api_key = "somekey1",
+                                progress = FALSE, cache = FALSE,
+                                confirm = FALSE)),
+    "charged to your prepaid credit"
+  )
+  # asked, and told to leave OpenAlex out
+  log <- mock_openalex(oa_budget(remaining = 0.001))
+  local_mocked_bindings(enrich_menu = function(title, choices) 2L)
+  suppressMessages(ris_enrich(oa_df(),
+                              providers = list("openalex", routing_provider("fake")),
+                              openalex_api_key = "somekey1", progress = FALSE,
+                              cache = FALSE, confirm = TRUE))
+  expect_length(log$urls, 1)
+})
+
+test_that("a run that fits the budget goes ahead without asking", {
+  mock_openalex(oa_budget())
+  local_mocked_bindings(enrich_menu = function(title, choices) {
+    stop("should not have asked")
+  })
+  expect_no_warning(suppressMessages(ris_enrich(
+    oa_df(), providers = "openalex", openalex_api_key = "somekey1",
+    progress = FALSE, cache = FALSE, confirm = TRUE
+  )))
+})
+
+test_that("the cost estimate counts only records that will be searched", {
+  df <- data.frame(
+    TY = "JOUR",
+    TI = c("Cash transfers and child health in Kenya", "Malaria",
+           "Microfinance and women's empowerment in Bangladesh", NA),
+    DO = c(NA, NA, "10.1/abc", NA),
+    AB = c(NA, NA, NA, NA),
+    stringsAsFactors = FALSE
+  )
+  need <- enrich_demand(df, enrich_fields(), "correct", match_control())
+  # record 2's title is too short to search on; record 4 has nothing to look up
+  expect_equal(need, list(search = 1L, doi = 1L))
+})
+
+# ---- the CrossRef email check before a run ----------------------------------
+
+crossref_provs <- function() {
+  build_enrich_providers(list("crossref", routing_provider("fake")),
+                         test_enrich_cfg())
+}
+
+provider_names <- function(provs) vapply(provs, `[[`, character(1), "name")
+
+test_that("with no CrossRef email and no prompting, it warns and goes ahead", {
+  # 120 searches at 1/s + 50 DOI lookups at 5/s = 130 s; polite: 40 + 5 = 45 s
+  expect_warning(
+    provs <- enrich_crossref_check(
+      crossref_provs(), "", "getOption(\"ristools.email\")",
+      need = list(search = 120L, doi = 50L), confirm = FALSE
+    ),
+    paste0("no contact email for CrossRef \\(getOption\\(\"ristools.email\"\\) ",
+           "is not set\\).*time at public-pool rates: 2 minutes; ",
+           "with an email: 45 seconds")
+  )
+  expect_equal(provider_names(provs), c("crossref", "fake"))
+})
+
+test_that("a CrossRef email found is reported, with the polite-pool time", {
+  expect_message(
+    provs <- enrich_crossref_check(
+      crossref_provs(), "someone@example.org", "the email argument",
+      need = list(search = 120L, doi = 50L), confirm = TRUE
+    ),
+    paste0("CrossRef contact email found \\(the email argument: ",
+           "someone@example.org\\).*time at polite-pool rates: 45 seconds")
+  )
+  expect_equal(provider_names(provs), c("crossref", "fake"))
+})
+
+test_that("an email that isn't one stops the run", {
+  expect_error(
+    enrich_crossref_check(crossref_provs(), "someone at example.org",
+                          "the email argument", list(search = 1L, doi = 0L),
+                          confirm = FALSE),
+    "doesn't look like an email address"
+  )
+  expect_true(enrich_email_ok("a.b@example.co.uk"))
+  expect_false(enrich_email_ok("someone@localhost"))
+  expect_false(enrich_email_ok("a b@example.org"))
+})
+
+test_that("with no CrossRef email the user can leave CrossRef out, or stop", {
+  need <- list(search = 2L, doi = 0L)
+  local_mocked_bindings(enrich_menu = function(title, choices) 2L)
+  provs <- suppressMessages(enrich_crossref_check(
+    crossref_provs(), "", "the email argument", need, confirm = TRUE
+  ))
+  expect_equal(provider_names(provs), "fake")
+
+  local_mocked_bindings(enrich_menu = function(title, choices) 3L)
+  expect_error(
+    suppressMessages(enrich_crossref_check(
+      crossref_provs(), "", "the email argument", need, confirm = TRUE
+    )),
+    "stopped before any lookups"
+  )
+})
+
+test_that("ris_enrich() runs the CrossRef check, naming where it looked", {
+  old <- options(ristools.email = NULL)
+  on.exit(options(old), add = TRUE)
+  seen <- character(0)
+  httr2::local_mocked_responses(function(req) {
+    seen <<- c(seen, req$url)
+    httr2::response_json(body = list(message = list(items = list())))
+  })
+  local_mocked_bindings(enrich_menu = function(title, choices) 2L)
+  msgs <- testthat::capture_messages(
+    out <- ris_enrich(oa_df(), providers = list("crossref", routing_provider("fake")),
+                      progress = FALSE, cache = FALSE, confirm = TRUE)
+  )
+  expect_match(paste(msgs, collapse = ""),
+               "getOption(\"ristools.email\") is not set", fixed = TRUE)
+  expect_length(seen, 0)
+
+  # an email given: reported, not asked about, and the run goes ahead
+  local_mocked_bindings(enrich_menu = function(title, choices) {
+    stop("should not have asked")
+  })
+  msgs <- testthat::capture_messages(
+    ris_enrich(oa_df(), providers = "crossref", email = " me@example.org ",
+               progress = FALSE, cache = FALSE, confirm = TRUE)
+  )
+  expect_match(paste(msgs, collapse = ""),
+               "(the email argument: me@example.org)", fixed = TRUE)
+  expect_length(seen, 2)
+  expect_match(seen[1], "mailto=me%40example.org", fixed = TRUE)
+})
+
+test_that("custom providers named crossref are not checked", {
+  local_mocked_bindings(enrich_menu = function(title, choices) {
+    stop("should not have asked")
+  })
+  expect_no_warning(enrich_quiet(
+    oa_df(), providers = list(fixed_provider("crossref", NULL)),
+    email = "", confirm = TRUE
+  ))
+})
+
+test_that("custom providers named openalex are not checked", {
+  local_mocked_bindings(enrich_menu = function(title, choices) {
+    stop("should not have asked")
+  })
+  expect_no_warning(enrich_quiet(
+    oa_df(), providers = list(fixed_provider("openalex", NULL)),
+    openalex_api_key = "", confirm = TRUE
+  ))
+})
+
+test_that("confirm must be TRUE or FALSE", {
+  expect_error(enrich_quiet(oa_df(), providers = list(fixed_provider("x", NULL)),
+                            confirm = NA), "TRUE or FALSE")
+})
+
 test_that("providers stop being asked once nothing requested is empty", {
   df <- ris_df(TI = "Cash transfers and schooling")
   cand <- list(title = "Cash transfers and schooling", abstract = "Done.")
@@ -415,7 +774,8 @@ test_that("DOI lookups are cached for the session, title searches are not", {
     stringsAsFactors = FALSE
   )
   run <- function() {
-    suppressMessages(ris_enrich(df, providers = "crossref", progress = FALSE))
+    suppressMessages(ris_enrich(df, providers = "crossref", progress = FALSE,
+                                email = "someone@example.org"))
   }
   run()
   run()

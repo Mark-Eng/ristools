@@ -217,6 +217,68 @@ enrich_user_agent <- function(email) {
 }
 
 
+# Longest Retry-After, in seconds, worth waiting for. A per-second rate limit
+# asks for a second or two; a used-up daily allowance asks for the hours until
+# it resets (OpenAlex sent 78755 s once, and httr2 dutifully sat there for most
+# of a day). Anything longer is treated as "this provider is done for today".
+enrich_max_retry_wait <- function() 60
+
+
+# "21.9 hours", "5 minutes", "12 seconds", "1 second", "under a second"
+enrich_format_wait <- function(secs) {
+  if (secs >= 7200) {
+    paste(format(round(secs / 3600, 1), nsmall = 1), "hours")
+  } else if (secs >= 120) {
+    paste(round(secs / 60), "minutes")
+  } else if (secs < 1) {
+    "under a second"
+  } else if (round(secs) == 1) {
+    "1 second"
+  } else {
+    paste(round(secs), "seconds")
+  }
+}
+
+
+# An HTTP failure as a condition the run can act on: `status` lets the OpenAlex
+# key check tell a rejected key from an outage, and class
+# "ristools_quota_exhausted" (an HTTP 429 asking for a wait longer than
+# enrich_max_retry_wait()) makes ris_enrich() drop the provider at once rather
+# than after five more refusals.
+enrich_http_error <- function(message, status = NA_integer_,
+                              retry_after = NA_real_) {
+  quota <- identical(as.integer(status), 429L) && !is.na(retry_after) &&
+    retry_after > enrich_max_retry_wait()
+  structure(
+    class = c(if (quota) "ristools_quota_exhausted", "ristools_http_error",
+              "error", "condition"),
+    list(message = message, call = NULL, status = as.integer(status),
+         retry_after = retry_after)
+  )
+}
+
+
+# Retry-After in seconds, or NA if absent or unreadable
+enrich_retry_after <- function(resp) {
+  v <- tryCatch(httr2::resp_retry_after(resp), error = function(e) NA_real_)
+  if (length(v) != 1 || !is.numeric(v)) NA_real_ else as.numeric(v)
+}
+
+
+# Worth retrying? 5xx, and a 429 unless it asks for a long wait: httr2 honours
+# Retry-After whatever its length, overriding `backoff`. (Apart from
+# enrich_http_get() so it can be tested: httr2's mocked responses skip the
+# retry loop.)
+enrich_is_transient <- function(resp) {
+  status <- httr2::resp_status(resp)
+  if (status == 429L) {
+    wait <- enrich_retry_after(resp)
+    return(is.na(wait) || wait <= enrich_max_retry_wait())
+  }
+  status %in% c(500L, 502L, 503L, 504L)
+}
+
+
 # throttle at `rate` requests per second with no burst allowance: a bucket of
 # ceiling(rate) tokens, refilled over ceiling(rate) / rate seconds
 enrich_http_get <- function(url, query = list(), headers = list(), cfg,
@@ -230,7 +292,10 @@ enrich_http_get <- function(url, query = list(), headers = list(), cfg,
   if (length(headers)) {
     req <- do.call(httr2::req_headers, c(list(req), headers))
   }
-  req <- httr2::req_user_agent(req, enrich_user_agent(cfg$email))
+  # the email goes to CrossRef only (its polite pool reads the User-Agent's
+  # mailto); OpenAlex and Semantic Scholar get the bare user agent
+  ua_email <- if (startsWith(realm, "crossref")) cfg$email else ""
+  req <- httr2::req_user_agent(req, enrich_user_agent(ua_email))
   req <- httr2::req_timeout(req, cfg$timeout)
   capacity <- max(1, ceiling(rate))
   req <- httr2::req_throttle(
@@ -242,9 +307,7 @@ enrich_http_get <- function(url, query = list(), headers = list(), cfg,
   req <- httr2::req_retry(
     req,
     max_tries = cfg$max_tries,
-    is_transient = function(resp) {
-      httr2::resp_status(resp) %in% c(429L, 500L, 502L, 503L, 504L)
-    },
+    is_transient = enrich_is_transient,
     backoff = function(i) min(2^i, 30)
   )
   req <- httr2::req_error(req, is_error = function(resp) FALSE)
@@ -259,11 +322,23 @@ enrich_http_get <- function(url, query = list(), headers = list(), cfg,
       substr(httr2::resp_body_string(resp), 1, 200),
       error = function(e) ""
     )
-    stop(
-      "HTTP ", status, " from ", url,
-      if (nzchar(detail)) paste0(": ", gsub("[[:space:]]+", " ", detail)),
-      call. = FALSE
-    )
+    detail <- gsub("[[:space:]]+", " ", detail)
+    wait <- if (status == 429L) enrich_retry_after(resp) else NA_real_
+    long_wait <- !is.na(wait) && wait > enrich_max_retry_wait()
+    stop(enrich_http_error(
+      paste0(
+        "HTTP ", status, " from ", url,
+        if (long_wait) {
+          paste0(": the server asks to wait ", enrich_format_wait(wait),
+                 " before trying again, which usually means the daily ",
+                 "allowance is used up")
+        },
+        if (nzchar(detail)) paste0(if (long_wait) " (" else ": ", detail,
+                                   if (long_wait) ")")
+      ),
+      status = status,
+      retry_after = wait
+    ))
   }
   httr2::resp_body_json(resp, simplifyVector = FALSE)
 }
@@ -291,6 +366,18 @@ crossref_select <- function() {
   )
 }
 
+# requests per second CrossRef allows: "single" (one work by DOI) or "list"
+# (a search), in the polite pool (with an email) or the public one
+crossref_rate <- function(kind = c("single", "list"), polite) {
+  kind <- match.arg(kind)
+  if (kind == "single") {
+    if (polite) 10 else 5
+  } else {
+    if (polite) 3 else 1
+  }
+}
+
+
 crossref_lookup <- function(query, cfg) {
   polite <- !is.null(cfg$email) && nzchar(cfg$email)
   mailto <- if (polite) list(mailto = cfg$email) else list()
@@ -304,7 +391,7 @@ crossref_lookup <- function(query, cfg) {
       query = mailto,
       cfg = cfg,
       realm = "crossref-single",
-      rate = if (polite) 10 else 5
+      rate = crossref_rate("single", polite)
     )
     if (is.null(body) || !is.list(body$message)) {
       return(NULL)
@@ -330,7 +417,7 @@ crossref_lookup <- function(query, cfg) {
     query = q,
     cfg = cfg,
     realm = "crossref-list",
-    rate = if (polite) 3 else 1
+    rate = crossref_rate("list", polite)
   )
   items <- body$message$items
   if (is.null(items)) {
@@ -387,10 +474,12 @@ crossref_normalise <- function(m) {
 #
 #  Since February 2026 OpenAlex wants an API key (api_key parameter). The old
 #  mailto "polite pool" is gone and mailto is ignored, so the email is not sent.
-#  Without a key there is a small daily allowance for testing; past it requests
-#  fail, and ris_enrich() reports them as failures. Usage beyond a free key's
-#  daily allowance is billed to the key's owner. 10 requests/s without a key,
-#  more with one; 5/s is used here.
+#  Usage is priced per request against a daily budget ($0.10 without a key, $1
+#  with a free one, as of late 2026), resetting at midnight UTC; usage beyond
+#  it is billed to the key's owner. A single work fetched by ID or DOI
+#  ("singleton") costs nothing, a filtered list $0.0001, a search $0.001, so
+#  DOIs are looked up as singletons and title searches are what use the budget.
+#  10 requests/s without a key, more with one; 5/s is used here.
 # ----------------------------------------------------------------------------
 
 openalex_select <- function() {
@@ -410,22 +499,22 @@ openalex_lookup <- function(query, cfg) {
   }
   doi <- clean_doi(query$doi)
   if (!is.na(doi)) {
+    # a singleton (/works/doi:...), which is free, rather than the filter
+    # ?filter=doi:..., which is billed as a list query; an unknown DOI is a 404
     body <- enrich_http_get(
-      "https://api.openalex.org/works",
-      query = c(
-        list(filter = paste0("doi:", doi), `per-page` = 1,
-             select = openalex_select()),
-        key
+      paste0(
+        "https://api.openalex.org/works/doi:",
+        utils::URLencode(doi, reserved = TRUE)
       ),
+      query = c(list(select = openalex_select()), key),
       cfg = cfg,
       realm = "openalex",
       rate = 5
     )
-    res <- body$results
-    if (is.null(res) || !length(res)) {
+    if (is.null(body) || !is.list(body) || !length(body)) {
       return(NULL)
     }
-    return(openalex_normalise(res[[1]]))
+    return(openalex_normalise(body))
   }
   if (is.null(query$title) || is.na(query$title)) {
     return(list())
@@ -451,6 +540,54 @@ openalex_lookup <- function(query, cfg) {
     return(list())
   }
   lapply(Filter(is.list, res), openalex_normalise)
+}
+
+
+# Ask OpenAlex about a key before a run: /rate-limit costs nothing and reports
+# the key's budget. Returns list(status = "ok" | "rejected" | "failed",
+# message, and for "ok" the numbers below, NA where the response lacks them).
+# The fields are read leniently (inside `rate_limit`, or at the top level)
+# because the response format was taken from OpenAlex's docs and user reports
+# in late 2026, not a published schema.
+openalex_check_key <- function(key, cfg) {
+  body <- tryCatch(
+    enrich_http_get(
+      "https://api.openalex.org/rate-limit",
+      query = list(api_key = key),
+      cfg = cfg,
+      realm = "openalex",
+      rate = 5
+    ),
+    error = function(e) e
+  )
+  if (inherits(body, "error")) {
+    status <- if (inherits(body, "ristools_http_error")) body$status else NA
+    rejected <- !is.na(status) && (status %in% c(401L, 403L) ||
+      (status == 400L && grepl("key", conditionMessage(body),
+                               ignore.case = TRUE)))
+    return(list(status = if (rejected) "rejected" else "failed",
+                message = conditionMessage(body)))
+  }
+  if (is.null(body) || !is.list(body)) {
+    return(list(status = "failed", message = "empty response"))
+  }
+  rl <- if (is.list(body$rate_limit)) body$rate_limit else body
+  num <- function(x) {
+    if (is.null(x) || !length(x)) return(NA_real_)
+    v <- suppressWarnings(as.numeric(x[[1]]))
+    if (length(v) == 1) v else NA_real_
+  }
+  costs <- rl$endpoint_costs_usd %||% list()
+  list(
+    status = "ok",
+    message = NA_character_,
+    daily_budget = num(rl$daily_budget_usd),
+    daily_remaining = num(rl$daily_remaining_usd),
+    prepaid_remaining = num(rl$prepaid_remaining_usd),
+    resets_in = num(rl$resets_in_seconds),
+    search_cost = num(costs$search),
+    singleton_cost = num(costs$singleton)
+  )
 }
 
 

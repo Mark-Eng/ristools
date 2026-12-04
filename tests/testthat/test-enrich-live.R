@@ -63,6 +63,21 @@ test_that("OpenAlex resolves a DOI and rebuilds the abstract", {
   expect_equal(doi_key(cand$doi), live_doi)
 })
 
+test_that("the OpenAlex key check reads a real /rate-limit response", {
+  # free: /rate-limit doesn't count against the key's budget. This is the
+  # check that the field names openalex_check_key() reads are the real ones.
+  skip_unless_live()
+  skip_if(!nzchar(Sys.getenv("OPENALEX_API_KEY")), "no OPENALEX_API_KEY")
+  chk <- openalex_check_key(Sys.getenv("OPENALEX_API_KEY"), live_cfg())
+  expect_equal(chk$status, "ok")
+  expect_false(is.na(chk$daily_remaining))
+  expect_false(is.na(chk$daily_budget))
+  expect_false(is.na(chk$resets_in))
+  expect_false(is.na(chk$search_cost))
+  expect_equal(openalex_check_key("not-a-real-key-000", live_cfg())$status,
+               "rejected")
+})
+
 test_that("ris_enrich() fills a thin record end to end", {
   skip_unless_live()
   df <- data.frame(TY = "JOUR", TI = live_title, DO = live_doi,

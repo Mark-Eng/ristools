@@ -205,7 +205,6 @@ normalise_hits <- function(v, provider) {
 # session cache of DOI-keyed lookups for the built-in providers. Never title
 # searches: two different records with similar titles must not share an answer.
 enrich_cache <- new.env(parent = emptyenv())
-enrich_state <- new.env(parent = emptyenv())
 
 # consecutive failures after which a provider is skipped for the rest of a run,
 # so an API that is down or refusing (no key, quota spent) is not retried for
@@ -230,7 +229,8 @@ enrich_call_lookup <- function(ctx, p, query) {
     ctx$failures[[p$name]] <- (ctx$failures[[p$name]] %||% 0L) + 1L
     enrich_add_row(
       ctx, "error", provider = p$name,
-      reason = "not looked up: provider disabled after repeated failures"
+      reason = paste0("not looked up: provider disabled earlier in this run (",
+                      ctx$disabled_reason[[p$name]], ")")
     )
     return(list(ok = FALSE))
   }
@@ -240,8 +240,17 @@ enrich_call_lookup <- function(ctx, p, query) {
     ctx$consecutive[[p$name]] <- (ctx$consecutive[[p$name]] %||% 0L) + 1L
     enrich_add_row(ctx, "error", provider = p$name,
                    reason = conditionMessage(v))
-    if (ctx$consecutive[[p$name]] >= enrich_max_consecutive_failures()) {
+    if (inherits(v, "ristools_quota_exhausted")) {
+      # a used-up allowance will not come back within the run: stop asking now
       ctx$disabled <- c(ctx$disabled, p$name)
+      ctx$disabled_reason[[p$name]] <- "rate limit or daily allowance used up"
+      message(
+        "ris_enrich(): ", p$name, " refused further requests (",
+        conditionMessage(v), "); not using it for the rest of this run."
+      )
+    } else if (ctx$consecutive[[p$name]] >= enrich_max_consecutive_failures()) {
+      ctx$disabled <- c(ctx$disabled, p$name)
+      ctx$disabled_reason[[p$name]] <- "repeated failures"
       message(
         "ris_enrich(): ", p$name, " failed ",
         enrich_max_consecutive_failures(), " times in a row (last: ",
@@ -649,11 +658,259 @@ enrich_report_frame <- function(rows) {
 }
 
 
-enrich_inform_once <- function(key, ...) {
-  if (!isTRUE(enrich_state[[key]])) {
-    assign(key, TRUE, envir = enrich_state)
-    message(...)
+# ----------------------------------------------------------------------------
+#  Checks before a run, one per built-in provider that has a setting worth
+#  knowing about before hundreds of requests go out:
+#
+#   - CrossRef: is there a contact email? Without one every request goes to
+#     the public pool, at a third of the polite pool's search rate.
+#   - OpenAlex: is there a key, does OpenAlex accept it, and does what is left
+#     of today's budget cover the run? OpenAlex bills per request, and a key
+#     that never reached R (.Renviron is read only at startup) or a budget too
+#     small for the run used to surface only as a ~22-hour Retry-After partway
+#     through.
+#
+#  Each says what it found. When something is missing or won't fit, the user
+#  is asked (with `confirm`) whether to go on, leave the provider out, or stop;
+#  without `confirm`, a warning and the run goes ahead.
+# ----------------------------------------------------------------------------
+
+# the prompt, apart so tests can answer it
+enrich_menu <- function(title, choices) {
+  utils::menu(choices, title = title)
+}
+
+
+# TRUE: keep the provider; FALSE: leave it out; anything else stops the run
+enrich_ask_provider <- function(label, title, yes) {
+  ans <- enrich_menu(title, c(
+    yes,
+    paste0("No, leave ", label, " out of this run"),
+    "Stop without looking anything up"
+  ))
+  ans <- suppressWarnings(as.integer(ans))
+  if (identical(ans, 1L)) {
+    return(TRUE)
   }
+  if (identical(ans, 2L)) {
+    message("ris_enrich(): leaving ", label, " out of this run.")
+    return(FALSE)
+  }
+  stop("ris_enrich(): stopped before any lookups were made.", call. = FALSE)
+}
+
+
+# ask, or warn and go ahead; TRUE to keep the provider
+enrich_go_on <- function(explain, title, yes, label, confirm) {
+  if (confirm) {
+    message(explain)
+    return(enrich_ask_provider(label, title, yes))
+  }
+  warning(explain, " Going ahead with ", label, ".", call. = FALSE)
+  TRUE
+}
+
+
+# which of `provs` is the built-in provider `name` (a test's stand-in with the
+# same name is not)
+enrich_is_builtin <- function(provs, name) {
+  vapply(provs, function(p) isTRUE(p$cacheable) && p$name == name, logical(1))
+}
+
+
+enrich_drop_provider <- function(provs, name) {
+  provs <- provs[!enrich_is_builtin(provs, name)]
+  if (!length(provs)) {
+    stop("ris_enrich(): with ", name, " left out there are no providers to ",
+         "ask, so nothing was looked up.", call. = FALSE)
+  }
+  provs
+}
+
+
+enrich_format_usd <- function(x) {
+  if (x == 0) "$0" else if (abs(x) < 0.01) sprintf("$%.4f", x) else sprintf("$%.2f", x)
+}
+
+
+# The most requests a run can make of one provider, if every record reaches
+# it: a title search for each record with no DOI, a usable title and an empty
+# field; a DOI lookup for each record with a DOI that will be checked or
+# filled. A DOI that fails its check adds a title search, which can't be known
+# in advance; an earlier provider filling a record saves the later ones'.
+enrich_demand <- function(df, fields, doi_mode, match) {
+  n_search <- 0L
+  n_doi <- 0L
+  for (i in seq_len(nrow(df))) {
+    rec <- enrich_record_info(df, i)
+    any_empty <- any(vapply(fields, function(f) field_empty(df, i, f),
+                            logical(1)))
+    if (!is.na(rec$doi)) {
+      if (any_empty || (doi_mode != "off" && !is.na(rec$title))) {
+        n_doi <- n_doi + 1L
+      }
+    } else if (any_empty && !is.na(rec$title) &&
+               title_n_tokens(rec$title) >= match$min_title_tokens) {
+      n_search <- n_search + 1L
+    }
+  }
+  list(search = n_search, doi = n_doi)
+}
+
+
+# a plausible email: something@something.something, no spaces
+enrich_email_ok <- function(email) {
+  grepl("^[^@[:space:]]+@[^@[:space:]]+\\.[^@[:space:]]+$", email)
+}
+
+
+# Returns `provs`, without CrossRef if the user chose to leave it out. An
+# email can't be checked with CrossRef (it has no endpoint for that, and
+# accepts any mailto), so only its shape is checked here.
+enrich_crossref_check <- function(provs, email, email_source, need, confirm) {
+  if (!any(enrich_is_builtin(provs, "crossref"))) {
+    return(provs)
+  }
+  if (nzchar(email) && !enrich_email_ok(email)) {
+    stop(
+      "ris_enrich(): the CrossRef contact email from ", email_source, " (\"",
+      email, "\") doesn't look like an email address. Fix it, or pass ",
+      "email = \"\" to use CrossRef's public pool.",
+      call. = FALSE
+    )
+  }
+  rates <- function(polite) {
+    enrich_format_wait(need$search / crossref_rate("list", polite) +
+                         need$doi / crossref_rate("single", polite))
+  }
+  requests <- paste0(
+    need$search, " CrossRef title search", if (need$search != 1) "es",
+    " and ", need$doi, " DOI lookup", if (need$doi != 1) "s"
+  )
+  if (nzchar(email)) {
+    message(
+      "ris_enrich(): CrossRef contact email found (", email_source, ": ",
+      email, "), so requests use CrossRef's polite pool. This run makes at ",
+      "most ", requests, " (time at polite-pool rates: ", rates(TRUE), ")."
+    )
+    return(provs)
+  }
+  keep <- enrich_go_on(
+    paste0(
+      "ris_enrich(): no contact email for CrossRef (", email_source,
+      " is not set), so requests go to CrossRef's public pool: ",
+      crossref_rate("list", FALSE), " title search a second rather than ",
+      crossref_rate("list", TRUE), ", and ", crossref_rate("single", FALSE),
+      " DOI lookups rather than ", crossref_rate("single", TRUE), ". This ",
+      "run makes at most ", requests, " (time at public-pool rates: ",
+      rates(FALSE), "; with an email: ", rates(TRUE), "). Set ",
+      "options(ristools.email = \"you@example.org\") or pass email =. ",
+      "CrossRef uses the email only to contact you about problems with ",
+      "your requests."
+    ),
+    "Use CrossRef without a contact email?",
+    "Yes, use CrossRef without an email",
+    "CrossRef",
+    confirm
+  )
+  if (keep) provs else enrich_drop_provider(provs, "crossref")
+}
+
+
+# Returns `provs`, without OpenAlex if the user chose to leave it out
+enrich_openalex_check <- function(provs, key, key_source, cfg, need, confirm) {
+  if (!any(enrich_is_builtin(provs, "openalex"))) {
+    return(provs)
+  }
+  go_on <- function(explain, title, yes) {
+    enrich_go_on(explain, title, yes, "OpenAlex", confirm)
+  }
+
+  keep <- TRUE
+  if (!nzchar(key)) {
+    keep <- go_on(
+      paste0(
+        "ris_enrich(): no OpenAlex API key found (", key_source, " is empty). ",
+        "Without one OpenAlex allows only a small daily allowance (about 100 ",
+        "title searches); lookups past it fail and are reported. Get a free ",
+        "key at https://openalex.org/settings/api. If the key is in .Renviron: ",
+        "R reads that file only at startup (restart R, or run ",
+        "readRenviron(\"~/.Renviron\")), and a .Renviron in the working ",
+        "directory is read instead of the one in your home directory."
+      ),
+      "Use OpenAlex without an API key?",
+      "Yes, use OpenAlex without a key"
+    )
+  } else {
+    ending <- if (nchar(key) >= 8) {
+      paste0(", ending \"", substr(key, nchar(key) - 3, nchar(key)), "\"")
+    } else {
+      ""
+    }
+    found <- paste0("OpenAlex API key found (", key_source, ending, ")")
+    chk <- openalex_check_key(key, cfg)
+    if (chk$status == "rejected") {
+      stop(
+        "ris_enrich(): ", found, ", but OpenAlex rejected it: ", chk$message,
+        ". Check the key at https://openalex.org/settings/api, or leave ",
+        "OpenAlex out with providers = c(\"crossref\", \"semantic_scholar\").",
+        call. = FALSE
+      )
+    }
+    if (chk$status == "failed") {
+      message("ris_enrich(): ", found, ", but checking it with OpenAlex ",
+              "failed (", chk$message, "); going ahead with it.")
+    } else {
+      left <- character(0)
+      if (!is.na(chk$daily_remaining)) {
+        left <- paste0(
+          " Left today: ", enrich_format_usd(chk$daily_remaining),
+          if (!is.na(chk$daily_budget)) {
+            paste0(" of ", enrich_format_usd(chk$daily_budget))
+          },
+          if (!is.na(chk$resets_in)) {
+            paste0(" (resets in ", enrich_format_wait(chk$resets_in), ")")
+          },
+          "."
+        )
+      }
+      prepaid <- if (is.na(chk$prepaid_remaining)) 0 else chk$prepaid_remaining
+      if (prepaid > 0) {
+        left <- paste0(left, " Prepaid credit: ", enrich_format_usd(prepaid), ".")
+      }
+      search_cost <- if (is.na(chk$search_cost)) 0.001 else chk$search_cost
+      doi_cost <- if (is.na(chk$singleton_cost)) 0 else chk$singleton_cost
+      est <- need$search * search_cost + need$doi * doi_cost
+      message(
+        "ris_enrich(): ", found, " and accepted.", left,
+        " This run makes at most ", need$search, " OpenAlex title search",
+        if (need$search != 1) "es", " and ", need$doi, " DOI lookup",
+        if (need$doi != 1) "s", " (about ", enrich_format_usd(est),
+        "; fewer if an earlier provider fills a record first, plus a search ",
+        "for each DOI that fails its check)."
+      )
+      if (!is.na(chk$daily_remaining) && est > chk$daily_remaining) {
+        keep <- go_on(
+          paste0(
+            "ris_enrich(): this run may cost more than the ",
+            enrich_format_usd(chk$daily_remaining),
+            " left of today's OpenAlex allowance. ",
+            if (est <= chk$daily_remaining + prepaid) {
+              "The rest would be charged to your prepaid credit."
+            } else {
+              paste0(
+                "If it runs out, OpenAlex is dropped for the rest of the run ",
+                "and later records are looked up in the other providers only."
+              )
+            }
+          ),
+          "Go ahead with OpenAlex?",
+          "Yes, go ahead with OpenAlex"
+        )
+      }
+    }
+  }
+  if (keep) provs else enrich_drop_provider(provs, "openalex")
 }
 
 
@@ -685,8 +942,8 @@ enrich_inform_once <- function(key, ...) {
 #'   * `"off"`: no checking; the DOI is used as given.
 #' @param match Title-matching thresholds, from [match_control()].
 #' @param email A contact email for CrossRef's "polite pool", which gets higher
-#'   rate limits. Defaults to `getOption("ristools.email")`. Never sent
-#'   anywhere else.
+#'   rate limits. Defaults to `getOption("ristools.email")`. Sent to CrossRef
+#'   only, never to OpenAlex or Semantic Scholar.
 #' @param s2_api_key A Semantic Scholar API key, sent as the `x-api-key`
 #'   header. Defaults to the `SEMANTIC_SCHOLAR_API_KEY` environment variable.
 #' @param openalex_api_key An OpenAlex API key. Defaults to the
@@ -696,6 +953,12 @@ enrich_inform_once <- function(key, ...) {
 #'   of the R session, so re-running on the same records does not repeat them.
 #'   Title searches are never cached.
 #' @param progress Show a progress bar. Defaults to `interactive()`.
+#' @param confirm Ask before going on if CrossRef is one of the `providers` and
+#'   there is no `email`, or OpenAlex is and there is no OpenAlex key or the run
+#'   may cost more than the key has left today (see "Rate limits, keys and
+#'   cost"). The choices are to go on, leave that provider out, or stop. With
+#'   `FALSE` there is a warning instead and the run goes ahead. Defaults to
+#'   `interactive()`, so a script never stops to ask.
 #'
 #' @return `df`, with empty fields filled. New tags (an `AB` column where the
 #'   file had none, say) are added as new columns, `NA` for every other record.
@@ -764,18 +1027,40 @@ enrich_inform_once <- function(key, ...) {
 #' other failure (a timeout, HTTP 429 or 5xx after retries, a refused key) is
 #' counted, listed as an `error` row in the report, and summarised in a
 #' warning, so an outage is not mistaken for records no one has heard of. A
-#' provider that fails five times in a row is not used for the rest of the run.
+#' provider that fails five times in a row is not used for the rest of the run,
+#' and one that answers HTTP 429 with a wait of more than a minute (a used-up
+#' daily allowance) is dropped at once.
 #'
 #' ## Rate limits, keys and cost
 #' Requests are throttled per provider and retried with backoff on HTTP 429
-#' and 5xx. CrossRef is free; an `email` moves you to its polite pool (3 rather
-#' than 1 search per second). Semantic Scholar is free; without a key you share
-#' one rate-limited pool with every other anonymous user and should expect
-#' failures on large runs. **OpenAlex has required an API key since February
-#' 2026**: without one only a small daily allowance is available, and usage
-#' beyond a free key's daily allowance is billed to the key's owner. Each record
-#' costs up to two requests per provider (a DOI lookup and a title search), so
-#' check your OpenAlex usage before enriching a large file.
+#' and 5xx; a server asking for a wait of up to a minute is waited for, a
+#' longer one is not. Semantic Scholar is free; without a key you share one
+#' rate-limited pool with every other anonymous user and should expect
+#' failures on large runs.
+#'
+#' **CrossRef is free, and faster with an email**: its polite pool allows 3
+#' title searches and 10 DOI lookups a second, against 1 and 5 without an
+#' email (as of late 2026). Before any lookups, `ris_enrich()` reports the
+#' email it will send, or that there is none, with how long the run's CrossRef
+#' requests take at those rates. With no email it asks whether to go on (or,
+#' with `confirm = FALSE`, warns and goes on). CrossRef has no way to check an
+#' email in advance, so only its form is checked: a value that isn't an email
+#' address stops the run.
+#'
+#' **OpenAlex charges per request against a daily budget** (as of late 2026:
+#' $0.10 a day without a key, $1 with a free key, resetting at midnight UTC;
+#' usage beyond it is billed to the key's owner). A DOI lookup is free, and a
+#' title search costs $0.001, so a free key covers about 1,000 title searches a
+#' day. Before any lookups, `ris_enrich()` says whether it found an OpenAlex
+#' key; if it did, it checks the key with OpenAlex (a free request) and reports
+#' what is left today next to the most this run could spend. A rejected key
+#' stops the run. With no key, or a run that may cost more than what is left,
+#' it asks whether to go on (or, with `confirm = FALSE`, warns and goes on).
+#'
+#' The key is read from `OPENALEX_API_KEY` when the function is called. If you
+#' keep it in `.Renviron`, note that R reads that file only at startup, and that
+#' a `.Renviron` in the working directory is read instead of the one in your
+#' home directory.
 #'
 #' ## Testing without the network
 #' Each provider is a `lookup` function taking one query, `list(doi, title,
@@ -829,8 +1114,14 @@ ris_enrich <- function(
   openalex_api_key = Sys.getenv("OPENALEX_API_KEY", ""),
   timeout = 10,
   cache = TRUE,
-  progress = interactive()
+  progress = interactive(),
+  confirm = interactive()
 ) {
+  key_from_env <- missing(openalex_api_key)
+  email_from_option <- missing(email)
+  if (!isTRUE(confirm) && !isFALSE(confirm)) {
+    stop("confirm must be TRUE or FALSE", call. = FALSE)
+  }
   if (inherits(df, "ris_records")) {
     stop(
       "ris_enrich() takes a data frame; convert with ris_to_df() first",
@@ -873,6 +1164,7 @@ ris_enrich <- function(
   if (!is.character(email) || length(email) != 1) {
     stop("email must be a single string", call. = FALSE)
   }
+  email <- trimws(email)
   s2_api_key <- if (is.null(s2_api_key) || is.na(s2_api_key)) "" else s2_api_key
   openalex_api_key <- if (is.null(openalex_api_key) || is.na(openalex_api_key)) {
     ""
@@ -889,22 +1181,26 @@ ris_enrich <- function(
     search_rows = 5L
   )
   provs <- build_enrich_providers(providers, cfg)
-  builtin <- vapply(provs, function(p) p$cacheable, logical(1))
-  pnames <- vapply(provs, `[[`, character(1), "name")
-  if (any(builtin & pnames == "crossref") && !nzchar(email)) {
-    enrich_inform_once(
-      "email",
-      "ris_enrich(): no contact email set, so CrossRef requests use its ",
-      "public pool (lower rate limits). Set options(ristools.email = ",
-      "\"you@example.org\") or pass email =."
+  if (any(enrich_is_builtin(provs, "crossref")) ||
+      any(enrich_is_builtin(provs, "openalex"))) {
+    need <- enrich_demand(df, fields, doi_mode, match)
+    provs <- enrich_crossref_check(
+      provs, email,
+      email_source = if (email_from_option) {
+        "getOption(\"ristools.email\")"
+      } else {
+        "the email argument"
+      },
+      need = need, confirm = confirm
     )
-  }
-  if (any(builtin & pnames == "openalex") && !nzchar(openalex_api_key)) {
-    enrich_inform_once(
-      "openalex_key",
-      "ris_enrich(): no OpenAlex API key (OPENALEX_API_KEY). OpenAlex allows ",
-      "only a small daily allowance without one; requests past it fail and ",
-      "are reported. A free key is available at https://openalex.org/settings/api."
+    provs <- enrich_openalex_check(
+      provs, openalex_api_key,
+      key_source = if (key_from_env) {
+        "the OPENALEX_API_KEY environment variable"
+      } else {
+        "the openalex_api_key argument"
+      },
+      cfg = cfg, need = need, confirm = confirm
     )
   }
 
@@ -921,6 +1217,7 @@ ris_enrich <- function(
   ctx$failures <- list()
   ctx$consecutive <- list()
   ctx$disabled <- character(0)
+  ctx$disabled_reason <- list()
 
   n <- nrow(df)
   bar <- NULL

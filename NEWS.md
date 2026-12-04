@@ -1,3 +1,15 @@
+# ristools 1.3.0
+
+* **`ris_enrich()` checks OpenAlex before any lookups.** OpenAlex charges each request against a daily budget, so when OpenAlex is one of the providers, `ris_enrich()` first says whether it found an API key. If it did, it checks the key with OpenAlex (a free request) and reports what is left today alongside the most the run could spend. A rejected key stops the run before anything is looked up. If there is no key, or the run may cost more than is left, it asks whether to go on, leave OpenAlex out, or stop. The new `confirm` argument (default `interactive()`) controls this: with `confirm = FALSE` it warns and goes on, so scripts never stop to ask. The no-key message explains that R reads `.Renviron` only at startup.
+
+* **`ris_enrich()` checks for a CrossRef email before any lookups**, in the same way. If CrossRef is one of the providers, it reports the contact email it will send and where it came from (the `email` argument or `getOption("ristools.email")`). If there is none, it says how long the run's CrossRef requests take in the public pool compared with the polite pool, and asks whether to go on, leave CrossRef out, or stop; with `confirm = FALSE` it warns and goes on. A value that isn't an email address stops the run. This replaces the once-per-session note about a missing email.
+
+* **The email is sent to CrossRef only.** Since 1.2.0 it had also gone to OpenAlex and Semantic Scholar in the User-Agent header of every request, contrary to the documentation.
+
+* **A used-up daily allowance no longer stalls the run.** A provider that answered HTTP 429 with a long `Retry-After` was waited for, however long: OpenAlex asking for 78,755 seconds (about 22 hours) left `ris_enrich()` sitting on "Waiting 78755s for retry backoff". Waits of up to a minute are still honoured. A longer one is now reported as a failure, and that provider is dropped for the rest of the run at once, rather than after five failures. The other providers carry on.
+
+* **OpenAlex DOI lookups are free.** They now fetch the work directly (`/works/doi:...`), which OpenAlex doesn't charge for, instead of running a filter query, which it bills as a list request. Title searches are what use an OpenAlex budget.
+
 # ristools 1.2.1
 
 * Fixed `ris_enrich()` title searches against CrossRef, which all failed with `HTTP 400 ... select-not-available`. The request asked for a `language` field, which CrossRef's search route doesn't offer, so every search was rejected and CrossRef was dropped for the rest of the run after five failures. Records found by a CrossRef title search no longer get a language from CrossRef; DOI lookups still return it, and OpenAlex and Semantic Scholar can still fill it.

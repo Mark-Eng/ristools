@@ -185,6 +185,129 @@ test_that("a CrossRef DOI is URL-encoded and the email sent as mailto", {
   expect_match(seen$options$useragent, "mailto:someone@example.org")
 })
 
+test_that("an OpenAlex DOI is fetched as a (free) singleton, not a filter", {
+  cfg <- test_enrich_cfg()
+  cfg$openalex_api_key <- "KEY"
+  seen <- NULL
+  httr2::local_mocked_responses(function(req) {
+    seen <<- req$url
+    httr2::response_json(body = list(
+      id = "https://openalex.org/W1", doi = "https://doi.org/10.1/abc",
+      display_name = "A title"
+    ))
+  })
+  cand <- openalex_lookup(list(doi = "https://doi.org/10.1/ABC"), cfg)
+  expect_equal(cand$doi, "10.1/abc")
+  expect_match(seen, "api.openalex.org/works/doi:10.1/ABC?", fixed = TRUE)
+  expect_false(grepl("filter=", seen, fixed = TRUE))
+  expect_match(seen, "api_key=KEY", fixed = TRUE)
+
+  httr2::local_mocked_responses(function(req) httr2::response(status_code = 404))
+  expect_null(openalex_lookup(list(doi = "10.1/none"), cfg))
+})
+
+test_that("a 429 is retried only if the wait it asks for is short", {
+  # OpenAlex once sent Retry-After: 78755 (about 22 hours) for a used-up
+  # daily allowance, and httr2 waited. (Tested on the decision itself:
+  # httr2's mocked responses bypass the retry loop.)
+  r429 <- function(wait) {
+    httr2::response(status_code = 429,
+                    headers = if (is.null(wait)) list() else list(`Retry-After` = wait))
+  }
+  expect_false(enrich_is_transient(r429("78755")))
+  expect_false(enrich_is_transient(r429("61")))
+  expect_true(enrich_is_transient(r429("60")))
+  expect_true(enrich_is_transient(r429("0")))
+  expect_true(enrich_is_transient(r429(NULL)))
+  expect_true(enrich_is_transient(httr2::response(status_code = 503)))
+  expect_false(enrich_is_transient(httr2::response(status_code = 400)))
+})
+
+test_that("a 429 asking for a long wait becomes a quota error", {
+  cfg <- test_enrich_cfg()
+  httr2::local_mocked_responses(function(req) {
+    httr2::response(status_code = 429, headers = list(`Retry-After` = "78755"),
+                    body = charToRaw("Too Many Requests"))
+  })
+  err <- tryCatch(openalex_lookup(list(doi = NA, title = "Some title here"), cfg),
+                  error = function(e) e)
+  expect_s3_class(err, "ristools_quota_exhausted")
+  expect_equal(err$status, 429L)
+  expect_match(conditionMessage(err), "HTTP 429")
+  expect_match(conditionMessage(err), "21.9 hours")
+  expect_match(conditionMessage(err), "Too Many Requests")
+
+  # a short-wait 429 that survives its retries is an ordinary failure
+  httr2::local_mocked_responses(function(req) {
+    httr2::response(status_code = 429, headers = list(`Retry-After` = "2"))
+  })
+  err <- tryCatch(openalex_lookup(list(doi = NA, title = "Some title here"), cfg),
+                  error = function(e) e)
+  expect_s3_class(err, "ristools_http_error")
+  expect_false(inherits(err, "ristools_quota_exhausted"))
+})
+
+test_that("enrich_http_error() marks only long-wait 429s as quota exhausted", {
+  expect_s3_class(enrich_http_error("x", 429L, 3600), "ristools_quota_exhausted")
+  expect_false(inherits(enrich_http_error("x", 429L, 5), "ristools_quota_exhausted"))
+  expect_false(inherits(enrich_http_error("x", 429L, NA), "ristools_quota_exhausted"))
+  expect_false(inherits(enrich_http_error("x", 503L, 3600), "ristools_quota_exhausted"))
+  expect_s3_class(enrich_http_error("x", 503L), "ristools_http_error")
+  expect_equal(enrich_format_wait(78755), "21.9 hours")
+  expect_equal(enrich_format_wait(300), "5 minutes")
+  expect_equal(enrich_format_wait(12), "12 seconds")
+  expect_equal(enrich_format_wait(1.2), "1 second")
+  expect_equal(enrich_format_wait(0.3), "under a second")
+})
+
+# trimmed from OpenAlex's documented /rate-limit response
+rate_limit_body <- function(remaining = 0.95, prepaid = 0) {
+  list(api_key = "abc...xyz", rate_limit = list(
+    daily_budget_usd = 1, daily_used_usd = 1 - remaining,
+    daily_remaining_usd = remaining, prepaid_balance_usd = prepaid,
+    prepaid_remaining_usd = prepaid, resets_at = "2026-12-04T00:00:00.000Z",
+    resets_in_seconds = 43200,
+    endpoint_costs_usd = list(singleton = 0, list = 0.0001, search = 0.001)
+  ))
+}
+
+test_that("the OpenAlex key check reads the budget from /rate-limit", {
+  cfg <- test_enrich_cfg()
+  seen <- NULL
+  httr2::local_mocked_responses(function(req) {
+    seen <<- req$url
+    httr2::response_json(body = rate_limit_body(prepaid = 5))
+  })
+  chk <- openalex_check_key("MYKEY", cfg)
+  expect_match(seen, "api.openalex.org/rate-limit?api_key=MYKEY", fixed = TRUE)
+  expect_equal(chk$status, "ok")
+  expect_equal(chk$daily_remaining, 0.95)
+  expect_equal(chk$daily_budget, 1)
+  expect_equal(chk$prepaid_remaining, 5)
+  expect_equal(chk$resets_in, 43200)
+  expect_equal(chk$search_cost, 0.001)
+  expect_equal(chk$singleton_cost, 0)
+
+  # fields missing from the response come back NA, not an error
+  httr2::local_mocked_responses(function(req) httr2::response_json(body = list(x = 1)))
+  chk <- openalex_check_key("MYKEY", cfg)
+  expect_equal(chk$status, "ok")
+  expect_true(is.na(chk$daily_remaining))
+})
+
+test_that("the OpenAlex key check tells a rejected key from an outage", {
+  cfg <- test_enrich_cfg()
+  httr2::local_mocked_responses(function(req) {
+    httr2::response(status_code = 401, body = charToRaw("Invalid API key"))
+  })
+  chk <- openalex_check_key("BAD", cfg)
+  expect_equal(chk$status, "rejected")
+  expect_match(chk$message, "HTTP 401")
+
+  httr2::local_mocked_responses(function(req) httr2::response(status_code = 503))
+  expect_equal(openalex_check_key("KEY", cfg)$status, "failed")
+})
+
 test_that("an OpenAlex title search defuses filter syntax", {
   cfg <- test_enrich_cfg()
   cfg$openalex_api_key <- "KEY"
@@ -204,9 +327,23 @@ test_that("an OpenAlex title search defuses filter syntax", {
   expect_match(decoded, "api_key=KEY", fixed = TRUE)
 })
 
+test_that("the email goes to CrossRef only", {
+  cfg <- test_enrich_cfg()
+  cfg$email <- "someone@example.org"
+  seen <- NULL
+  httr2::local_mocked_responses(function(req) {
+    seen <<- req
+    httr2::response_json(body = list(results = list()))
+  })
+  openalex_lookup(list(doi = NA, title = "Some title here"), cfg)
+  expect_false(grepl("someone", seen$url, fixed = TRUE))
+  expect_false(grepl("mailto", seen$options$useragent, fixed = TRUE))
+})
+
 test_that("the Semantic Scholar key goes in a header", {
   cfg <- test_enrich_cfg()
   cfg$s2_api_key <- "S2KEY"
+  cfg$email <- "someone@example.org"
   seen <- NULL
   httr2::local_mocked_responses(function(req) {
     seen <<- req
@@ -214,6 +351,7 @@ test_that("the Semantic Scholar key goes in a header", {
   })
   s2_lookup(list(doi = NA, title = "Cost-effectiveness of feeding"), cfg)
   expect_equal(seen$headers$`x-api-key`, "S2KEY")
+  expect_false(grepl("mailto", seen$options$useragent, fixed = TRUE))
   expect_match(utils::URLdecode(seen$url), "query=Cost effectiveness of feeding",
                fixed = TRUE)
 })

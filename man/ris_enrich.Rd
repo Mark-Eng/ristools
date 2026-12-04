@@ -15,7 +15,8 @@ ris_enrich(
   openalex_api_key = Sys.getenv("OPENALEX_API_KEY", ""),
   timeout = 10,
   cache = TRUE,
-  progress = interactive()
+  progress = interactive(),
+  confirm = interactive()
 )
 }
 \arguments{
@@ -49,8 +50,8 @@ title match, not from the doubtful DOI.
 \item{match}{Title-matching thresholds, from \code{\link[=match_control]{match_control()}}.}
 
 \item{email}{A contact email for CrossRef's "polite pool", which gets higher
-rate limits. Defaults to \code{getOption("ristools.email")}. Never sent
-anywhere else.}
+rate limits. Defaults to \code{getOption("ristools.email")}. Sent to CrossRef
+only, never to OpenAlex or Semantic Scholar.}
 
 \item{s2_api_key}{A Semantic Scholar API key, sent as the \code{x-api-key}
 header. Defaults to the \code{SEMANTIC_SCHOLAR_API_KEY} environment variable.}
@@ -65,6 +66,13 @@ of the R session, so re-running on the same records does not repeat them.
 Title searches are never cached.}
 
 \item{progress}{Show a progress bar. Defaults to \code{interactive()}.}
+
+\item{confirm}{Ask before going on if CrossRef is one of the \code{providers} and
+there is no \code{email}, or OpenAlex is and there is no OpenAlex key or the run
+may cost more than the key has left today (see "Rate limits, keys and
+cost"). The choices are to go on, leave that provider out, or stop. With
+\code{FALSE} there is a warning instead and the run goes ahead. Defaults to
+\code{interactive()}, so a script never stops to ask.}
 }
 \value{
 \code{df}, with empty fields filled. New tags (an \code{AB} column where the
@@ -146,20 +154,42 @@ A provider that answers 404 or returns nothing has not found the record. Any
 other failure (a timeout, HTTP 429 or 5xx after retries, a refused key) is
 counted, listed as an \code{error} row in the report, and summarised in a
 warning, so an outage is not mistaken for records no one has heard of. A
-provider that fails five times in a row is not used for the rest of the run.
+provider that fails five times in a row is not used for the rest of the run,
+and one that answers HTTP 429 with a wait of more than a minute (a used-up
+daily allowance) is dropped at once.
 }
 
 \subsection{Rate limits, keys and cost}{
 
 Requests are throttled per provider and retried with backoff on HTTP 429
-and 5xx. CrossRef is free; an \code{email} moves you to its polite pool (3 rather
-than 1 search per second). Semantic Scholar is free; without a key you share
-one rate-limited pool with every other anonymous user and should expect
-failures on large runs. \strong{OpenAlex has required an API key since February
-2026}: without one only a small daily allowance is available, and usage
-beyond a free key's daily allowance is billed to the key's owner. Each record
-costs up to two requests per provider (a DOI lookup and a title search), so
-check your OpenAlex usage before enriching a large file.
+and 5xx; a server asking for a wait of up to a minute is waited for, a
+longer one is not. Semantic Scholar is free; without a key you share one
+rate-limited pool with every other anonymous user and should expect
+failures on large runs.
+
+\strong{CrossRef is free, and faster with an email}: its polite pool allows 3
+title searches and 10 DOI lookups a second, against 1 and 5 without an
+email (as of late 2026). Before any lookups, \code{ris_enrich()} reports the
+email it will send, or that there is none, with how long the run's CrossRef
+requests take at those rates. With no email it asks whether to go on (or,
+with \code{confirm = FALSE}, warns and goes on). CrossRef has no way to check an
+email in advance, so only its form is checked: a value that isn't an email
+address stops the run.
+
+\strong{OpenAlex charges per request against a daily budget} (as of late 2026:
+$0.10 a day without a key, $1 with a free key, resetting at midnight UTC;
+usage beyond it is billed to the key's owner). A DOI lookup is free, and a
+title search costs $0.001, so a free key covers about 1,000 title searches a
+day. Before any lookups, \code{ris_enrich()} says whether it found an OpenAlex
+key; if it did, it checks the key with OpenAlex (a free request) and reports
+what is left today next to the most this run could spend. A rejected key
+stops the run. With no key, or a run that may cost more than what is left,
+it asks whether to go on (or, with \code{confirm = FALSE}, warns and goes on).
+
+The key is read from \code{OPENALEX_API_KEY} when the function is called. If you
+keep it in \code{.Renviron}, note that R reads that file only at startup, and that
+a \code{.Renviron} in the working directory is read instead of the one in your
+home directory.
 }
 
 \subsection{Testing without the network}{

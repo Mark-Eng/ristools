@@ -25,7 +25,13 @@ Deliberate differences:
   `None`. Here only 404 / empty is "not found"; anything a lookup raises is
   counted, reported, and warned about. After 5 consecutive failures a provider
   is dropped for the rest of the run, so an outage or a refused key does not
-  cost a timeout-plus-retries per remaining record.
+  cost a timeout-plus-retries per remaining record. An HTTP 429 asking for a
+  wait over `enrich_max_retry_wait()` (60 s) is not retried, and it drops the
+  provider at once (class `ristools_quota_exhausted`). Before 1.3.0, httr2
+  honoured any `Retry-After`, overriding our `backoff` cap, and a run sat on
+  "Waiting 78755s for retry backoff" when OpenAlex's daily budget ran out.
+  httr2's mocked responses skip the retry loop, so the retry decision is
+  `enrich_is_transient()` and is tested directly.
 - **A DOI record with no title** neither verifies nor triggers a correction
   attempt (sr-platform tried a correction anyway). No title is no evidence.
 - **`doi_mode`**: `"correct"` (sr-platform's behaviour) is the default, by the
@@ -71,11 +77,38 @@ two `AB` lines.
   DOI lookups take no `select` and do. The list is `crossref_select()`, and
   a test pins it. The mocked tests can't tell a valid field name from an
   invalid one, so after changing the list, run the live tests.
-- **OpenAlex**: API key required since Feb 2026 (`api_key` param); `mailto` is
-  ignored and is not sent. Without a key there is a tiny daily allowance; with a
-  free key a daily allowance, beyond which usage is billed. 10 req/s no key.
+  The rates live in `crossref_rate()`, which both the throttle and the
+  pre-run time estimate (`enrich_crossref_check()`) read. CrossRef can't
+  validate a mailto in advance, so the check only looks at the email's form.
+  The email goes in the User-Agent and the `mailto` parameter of CrossRef
+  requests only. Up to 1.2.1 `enrich_http_get()` put it in the User-Agent
+  of every provider's requests; a test now pins that it doesn't.
+- **OpenAlex**: API key since Feb 2026 (`api_key` param); `mailto` is
+  ignored and is not sent. Billing is a daily USD budget, resetting at
+  midnight UTC: $0.10/day with no key, $1/day with a free key, beyond which
+  usage is billed. Per request: singleton $0, list $0.0001, search $0.001
+  (semantic and content requests cost more). DOI lookups therefore use the
+  singleton `/works/doi:<doi>` (free; an unknown DOI is a 404), not
+  `?filter=doi:` (a list). Up to 1.2.1 they used the filter. Title searches
+  (`filter=title.search:`) are assumed to be billed as search, which is
+  where the budget goes. 10 req/s no key, 30 with a free key.
   Filter values: `,` separates filters and `|` is OR, so both are stripped from
   title searches; titles are lower-cased so `AND`/`OR`/`NOT` are not operators.
+- **OpenAlex `/rate-limit?api_key=`** is free and returns, under
+  `rate_limit`, the fields `daily_budget_usd`, `daily_remaining_usd`,
+  `prepaid_remaining_usd`, `resets_in_seconds` and `endpoint_costs_usd`
+  (`singleton`, `list`, `search`, …). The field names come from OpenAlex's
+  docs and a pasted real response, so `openalex_check_key()` reads them
+  leniently: it looks inside `rate_limit` or at the top level, and a missing
+  field gives NA. The live test checks them against the real API. A rejected
+  key is assumed to be a 401/403 (or a 400 mentioning the key); that
+  assumption is unverified, and the live test checks it with a fake key.
+  `ris_enrich()` calls it before every run that includes OpenAlex
+  (`enrich_openalex_check()`), and compares `daily_remaining_usd` with a
+  worst-case estimate (`enrich_openalex_demand()`: one search per record
+  with no DOI, a usable title and an empty field).
+- **`.Renviron`** is read only at R startup, and a project-level `.Renviron`
+  replaces the user-level one. That is why the no-key message mentions both.
 - **Semantic Scholar**: `x-api-key` header; a key gets 1 req/s of its own,
   anonymous callers share one pool and see frequent 429s. Hyphens in search
   queries match nothing, so they become spaces.
