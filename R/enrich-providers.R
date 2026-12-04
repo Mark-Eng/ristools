@@ -277,6 +277,20 @@ enrich_http_get <- function(url, query = list(), headers = list(), cfg,
 #  requests 1/s public, 3/s polite.
 # ----------------------------------------------------------------------------
 
+# Fields requested from a CrossRef search (the /works list route). Only names
+# CrossRef allows in `select` may appear: one it doesn't know fails the whole
+# request with HTTP 400 "select-not-available". `language` is such a field
+# (it is in full records but not selectable), and listing it once made every
+# title search fail. Single-DOI lookups take no `select` and still return the
+# language.
+crossref_select <- function() {
+  paste(
+    "DOI", "title", "author", "issued", "abstract", "container-title",
+    "volume", "issue", "page", "publisher", "URL", "ISBN",
+    sep = ","
+  )
+}
+
 crossref_lookup <- function(query, cfg) {
   polite <- !is.null(cfg$email) && nzchar(cfg$email)
   mailto <- if (polite) list(mailto = cfg$email) else list()
@@ -304,11 +318,7 @@ crossref_lookup <- function(query, cfg) {
     list(
       query.bibliographic = query$title,
       rows = cfg$search_rows,
-      select = paste(
-        "DOI,title,author,issued,abstract,container-title,volume,issue,page,",
-        "publisher,URL,language,ISBN",
-        sep = ""
-      )
+      select = crossref_select()
     ),
     if (length(query$authors)) {
       list(query.author = paste(query$authors, collapse = " "))

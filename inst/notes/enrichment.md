@@ -64,7 +64,13 @@ two `AB` lines.
 
 - **CrossRef**: polite pool via `mailto` param + User-Agent. Single-record
   requests 5/s public, 10/s polite; list/search requests 1/s public, 3/s
-  polite (from 21 July 2026).
+  polite (from 21 July 2026). The search route's `select` accepts only a
+  fixed set of field names, and one unknown name fails the whole request with
+  HTTP 400 `select-not-available`. `language` is not selectable (it appears
+  in full records only), so CrossRef title-search hits carry no language;
+  DOI lookups take no `select` and do. The list is `crossref_select()`, and
+  a test pins it. The mocked tests can't tell a valid field name from an
+  invalid one, so after changing the list, run the live tests.
 - **OpenAlex**: API key required since Feb 2026 (`api_key` param); `mailto` is
   ignored and is not sent. Without a key there is a tiny daily allowance; with a
   free key a daily allowance, beyond which usage is billed. 10 req/s no key.

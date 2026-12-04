@@ -147,6 +147,25 @@ test_that("a CrossRef title search returns every candidate, unfiltered", {
   expect_match(seen, "rows=5")
 })
 
+test_that("a CrossRef title search selects only fields CrossRef accepts", {
+  # CrossRef rejects the whole search (HTTP 400, select-not-available) if any
+  # select field is unknown; `language` was one, and broke every title search
+  cfg <- test_enrich_cfg()
+  seen <- NULL
+  httr2::local_mocked_responses(function(req) {
+    seen <<- req$url
+    httr2::response_json(body = list(message = list(items = list())))
+  })
+  crossref_lookup(list(doi = NA, title = "Real title"), cfg)
+  sel <- httr2::url_parse(seen)$query$select
+  expect_setequal(
+    strsplit(sel, ",", fixed = TRUE)[[1]],
+    c("DOI", "title", "author", "issued", "abstract", "container-title",
+      "volume", "issue", "page", "publisher", "URL", "ISBN")
+  )
+  expect_false(grepl("language", sel, fixed = TRUE))
+})
+
 test_that("a CrossRef DOI is URL-encoded and the email sent as mailto", {
   cfg <- test_enrich_cfg()
   cfg$email <- "someone@example.org"

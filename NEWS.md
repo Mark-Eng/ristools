@@ -1,3 +1,7 @@
+# ristools 1.2.1
+
+* Fixed `ris_enrich()` title searches against CrossRef, which all failed with `HTTP 400 ... select-not-available`. The request asked for a `language` field, which CrossRef's search route doesn't offer, so every search was rejected and CrossRef was dropped for the rest of the run after five failures. Records found by a CrossRef title search no longer get a language from CrossRef; DOI lookups still return it, and OpenAlex and Semantic Scholar can still fill it.
+
 # ristools 1.2.0
 
 * **New `ris_enrich()` fills missing metadata**, abstracts especially, by looking records up in CrossRef, OpenAlex and Semantic Scholar. It is fill-only: a field is written only where every tag that can carry it is empty (an abstract in `N2` counts as present), so a record enrichment does not touch writes back byte-for-byte as before, and one it does touch differs only in the tags it filled. Fills go to the tags the file already uses (`A1`/`N2`/`JF` for an Ovid export, `AU`/`AB`/`JO` for EconLit). Ported from the sr-platform enrichment service.
