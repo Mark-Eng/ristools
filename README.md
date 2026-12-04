@@ -308,6 +308,40 @@ write_ris(df, "openalex.ris", warn_dropped = FALSE)
 
 The columns are dropped either way — the argument only controls whether you are told. Selecting the columns you want first does the same job and leaves the warning available for the cases you did not expect.
 
+## Filling missing metadata
+
+`ris_enrich()` looks each record up in CrossRef, OpenAlex and Semantic Scholar, by DOI or by title, and fills the fields it is missing — abstracts especially:
+
+```r
+options(ristools.email = "you@example.org")   # CrossRef's polite pool
+refs <- read_ris("search.ris")
+refs <- ris_enrich(refs)   # prints a one-line summary when done
+write_ris(refs, "search_enriched.ris")
+
+report <- enrich_report(refs)
+report[report$action == "doi_suspect", c("record", "old_doi", "new_doi", "record_title")]
+```
+
+**It only fills gaps.** A field is written only where every tag that can carry it is empty — an abstract in `N2` counts as an abstract, a journal in `JF` as a journal — and nothing already there is changed. Fills go to the tag the file already uses for that field, so an Ovid export gains `N2`/`JF` lines and an EconLit one `AB`/`JO` lines. A record enrichment did not touch writes back byte-for-byte as before; one it did touch differs only in the lines it filled. The report rides on the data frame as an attribute, which `write_ris()` ignores.
+
+**DOIs are checked first.** If a record's DOI points to a paper with a different title, the DOI is reported as suspect and the record is filled from a title search instead. `doi_mode = "correct"` (the default) applies a replacement whose title is near-identical, keeping the old DOI in the report; `doi_mode = "flag"` never changes `DO` but reports any replacement it found; `doi_mode = "off"` uses the DOI as given.
+
+**Title matches are guarded.** Matching on title alone rejects titles shorter than three words, candidates whose title is a subset or superset of the record's (a truncated title, or a short title like `"Malaria"` against a long review), and errata, retractions and replies that repeat the paper's title. `match_control()` sets the thresholds.
+
+| field | counts as present | filled into |
+|---|---|---|
+| authors | `AU`, `A1` | `AU` or `A1` |
+| year | `PY`, `Y1`, `DA` | `PY` or `Y1` |
+| abstract | `AB`, `N2` | `AB` or `N2` |
+| doi | `DO`, `DI` | `DO` |
+| journal | `JO`, `JF`, `T2`, `JA`, `JT`, `SO` | `JO`, `JF`, `T2` or `JA` |
+| volume, issue, pages | `VL`, `IS`, `SP`/`BP`/`EP` | `VL`, `IS`, `SP` + `EP` |
+| publisher, url, language | `PB`, `UR`, `LA` | `PB`, `UR`, `LA` |
+
+**Keys and cost.** CrossRef and Semantic Scholar are free; set `options(ristools.email = ...)` for CrossRef's faster pool and `SEMANTIC_SCHOLAR_API_KEY` to avoid sharing Semantic Scholar's anonymous rate limit. OpenAlex has required an API key (`OPENALEX_API_KEY`) since February 2026, and usage beyond a free key's daily allowance is billed — each record costs up to two OpenAlex requests. Leave it out with `providers = c("crossref", "semantic_scholar")` if you prefer. Failed lookups are reported as failures, not as "not found".
+
+Authors from OpenAlex and Semantic Scholar arrive as display names (`"Massimo Aria"`) and are inverted to `"Aria, Massimo"` with the same heuristic as `apply_ris_tags()`, which is wrong for names stored family-name first.
+
 ## Using `write_ris()` 
 
 A column reaches the file if `tag_map` names it, or the dialect maps it (`author` → `AU`), or it is already one of `ris_valid_tags()`. Anything else is dropped, with one warning listing the columns one per line — `warn_dropped = FALSE` silences it without changing what is written.
@@ -346,6 +380,9 @@ Because the drop happens before any value is read, a list column — which `as.c
 | `apply_ris_tags()` | OpenAlex column names &rarr; RIS tags |
 | `oa_ris_tags()` | the OpenAlex column &rarr; RIS tag mapping |
 | `oa_ris_types()` | the OpenAlex type &rarr; RIS `TY` mapping |
+| `ris_enrich()` | fill missing fields from CrossRef, OpenAlex and Semantic Scholar |
+| `match_control()` | title-matching thresholds for `ris_enrich()` |
+| `enrich_report()` | the audit trail of a `ris_enrich()` run |
 
 ## License
 

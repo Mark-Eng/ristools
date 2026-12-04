@@ -1,3 +1,15 @@
+# ristools 1.2.0
+
+* **New `ris_enrich()` fills missing metadata**, abstracts especially, by looking records up in CrossRef, OpenAlex and Semantic Scholar. It is fill-only: a field is written only where every tag that can carry it is empty (an abstract in `N2` counts as present), so a record enrichment does not touch writes back byte-for-byte as before, and one it does touch differs only in the tags it filled. Fills go to the tags the file already uses (`A1`/`N2`/`JF` for an Ovid export, `AU`/`AB`/`JO` for EconLit). Ported from the sr-platform enrichment service.
+
+* **Existing DOIs are checked before anything is filled.** A DOI whose record has a different title is reported as suspect, with a replacement if a title search finds a near-identical one; `doi_mode = "correct"` (the default) rewrites it to that replacement, keeping the old DOI in the report; `doi_mode = "flag"` never changes `DO`; and `doi_mode = "off"` skips the check.
+
+* **Title matching guards against subset matches.** The measure sr-platform uses (rapidfuzz's token-set ratio) scores 1.0 whenever one title's words are a subset of the other's, so `"Malaria"` matched a review of malaria control and a paper matched its own erratum. `match_control()` adds a token-sort floor, a minimum title length for matching on title alone, and rejection of erratum/retraction/reply notices. `match_control(sort_min = 0, min_title_tokens = 0, reject_notices = FALSE)` restores the old behaviour.
+
+* **`enrich_report()`** returns the audit trail: one row per field filled, DOI verdict, record skipped or unmatched, and lookup that failed. A failed lookup (timeout, rate limit, server error) is reported as a failure and summarised in a warning, never treated as "not found".
+
+* New dependencies: `httr2` and `stringdist`.
+
 # ristools 1.1.4
 
 * `read_ris()` now strips a byte order mark from the start of every line, not just the first. A file made by joining several exports carries a BOM at the head of each one; the `TY` behind it was not recognised as a tag, and the record failed to parse.
